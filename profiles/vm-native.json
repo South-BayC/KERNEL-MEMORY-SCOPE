@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "name": "vm-native",
+  "mode": "native",
+  "arch": "x86_64",
+  "word_size": 8,
+  "toolchain": {"prefix": "", "sysroot": "", "static_libbpf": false},
+  "kernel": {"btf": "/sys/kernel/btf/vmlinux", "vmlinux": "", "source": ""},
+  "bpf": {"mcpu": "v3", "target_arch": "x86"},
+  "build_dir": "build-target/vm-native"
+}

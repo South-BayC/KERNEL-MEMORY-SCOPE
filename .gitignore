@@ -1,0 +1,13 @@
+# 构建与运行产物（按需生成，不入库）
+build/
+build-target/
+sessions/
+
+# 编译与工具产物
+*.o
+*.a
+*.so
+*.pyc
+__pycache__/
+.vscode/
+.idea/

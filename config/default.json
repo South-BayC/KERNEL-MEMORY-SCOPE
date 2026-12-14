@@ -1,0 +1,32 @@
+{
+  "collector": {
+    "enable_heap": true,
+    "enable_buddy": true,
+    "enable_cma": false,
+    "ring_buffer_bytes": 8388608,
+    "user_queue_capacity": 65536,
+    "enable_cache_free": false,
+    "enable_bulk_free": false,
+    "enable_stacks": false,
+    "enable_page_fail": false
+  },
+  "sampling": {
+    "buddy_interval_ms": 1000,
+    "analysis_window_ms": 5000
+  },
+  "analysis": {
+    "enable_fingerprint": false,
+    "enable_cross_layer_rules": true,
+    "thresholds": {
+      "heap_growth_min_windows": 3,
+      "buddy_min_declines": 2,
+      "min_observation_seconds": 10,
+      "incomplete_loss_pct": 5,
+      "double_emit_gap_us": 100
+    }
+  },
+  "output": {
+    "session_dir": "./sessions",
+    "format": "json"
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "collector": {
+    "enable_heap": false,
+    "enable_buddy": true
+  },
+  "sampling": {
+    "buddy_interval_ms": 1000,
+    "analysis_window_ms": 5000
+  },
+  "analysis": {
+    "enable_cross_layer_rules": false
+  },
+  "output": {
+    "session_dir": "./sessions",
+    "format": "json"
+  }
+}
