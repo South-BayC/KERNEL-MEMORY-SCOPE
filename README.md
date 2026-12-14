@@ -15,7 +15,7 @@ Linux 内核内存全链路观测与智能诊断系统（`kmscope`）。
 > 路径过滤、JSON 报告、**会话持久化、report/analyze、会话对比（diff）、
 > 配置文件、status/stop、snapshot --once** 均已实现。
 >
-> 仓库只保留源码、测试、文档与 `dist/` 部署包；`build/`、`build-target/`、
+> 仓库只保留源码、测试与文档；`build/`、`build-target/`、`dist/`
 > `sessions/` 是运行产物，按需生成。
 
 ## 验收状态（2026-12-14，x86_64 真机）
@@ -25,7 +25,7 @@ Linux 内核内存全链路观测与智能诊断系统（`kmscope`）。
 | 单元测试 | 宿主构建与目标构建各自 `ctest` **17/17**，无 warning/error |
 | 集成回归 | L0+L1 **116 PASS / 0 FAIL / 2 SKIP**（SKIP：共享目录不支持 chmod） |
 | 真实负载 60 秒（`--stacks --bulk-free`） | `duplicate_alloc=4`、`unmatched_free=84`（1.66%）、补采命中 721、提交/队列丢弃 0 |
-| 部署包 | `dist/kmscope-vm-native-0.1.0-20261214T084509Z.tar.gz`（权限 0755/0644，SHA-256 已校验） |
+| 部署包 | `scripts/package.sh` 按需生成 `dist/kmscope-<target>-<version>-<时间>.tar.gz`（权限 0755/0644，附 SHA-256） |
 | 仍未验证 | ARM64 运行时；真实页面分配失败覆盖率（本机无 fault injection） |
 
 60 秒会话的质量仍是 `DEGRADED`：规则只要存在 `duplicate>0` 或 `unmatched>0`
@@ -591,7 +591,7 @@ KERNEL-MEMORY-SCOPE/
 ├── CMakeLists.txt
 ├── config/             # 配置样板：default.json（路线 A）/ buddy-only.json（路线 B）
 ├── profiles/           # 目标配置：target gen / target build 的输入
-├── dist/               # 已构建的部署包与 SHA-256（按需重新生成）
+├── dist/               # 部署包与 SHA-256（scripts/package.sh 生成，仓库不预置）
 ├── include/            # 公共头文件（含 event.h 内核/用户态共享结构）
 ├── bpf/
 │   ├── mem_events.bpf.c    # eBPF 采集程序
