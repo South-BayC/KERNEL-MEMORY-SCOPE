@@ -599,6 +599,7 @@ struct page_fail_req {
     __u64 gfp_flags;
     __u32 order;
     __s32 preferred_nid;
+    __s32 stack_id; /* 入口抓取的调用栈；低阶/失败为 -1 */
 };
 
 /* 每个 tid 的暂存槽：depth 为已用层数，req[] 为栈（下标 0 为最外层） */
@@ -747,6 +748,17 @@ int handle_page_alloc_entry(struct pt_regs *ctx)
     slot->req[depth].gfp_flags = (__u64)((__u32)PT_REGS_PARM1(ctx));
     slot->req[depth].order = (__u32)PT_REGS_PARM2(ctx);
     slot->req[depth].preferred_nid = (__s32)PT_REGS_PARM3(ctx);
+    slot->req[depth].stack_id = -1;
+    /*
+     * 只对高阶请求抓栈：入口对每次分配都执行，低阶分配频率太高。
+     * 栈采集失败不阻止暂存：失败时 stack_id=-1，报告显示"未采集"。
+     */
+    if (slot->req[depth].order >= KM_PAGE_FAIL_STACK_MIN_ORDER) {
+        __s32 sid = bpf_get_stackid(ctx, &stacks, BPF_F_FAST_STACK_CMP);
+
+        if (sid >= 0)
+            slot->req[depth].stack_id = sid;
+    }
     slot->depth = depth + 1;
     return 0;
 }
@@ -802,6 +814,7 @@ int handle_page_alloc_exit(struct pt_regs *ctx)
     local.gfp_flags = 0;
     local.order = 0;
     local.preferred_nid = 0;
+    local.stack_id = -1;
 
     paired = 0;
     slot = bpf_map_lookup_elem(&page_fail_arg, &tid);
@@ -833,6 +846,7 @@ int handle_page_alloc_exit(struct pt_regs *ctx)
             local.gfp_flags = slot->req[depth].gfp_flags;
             local.order = slot->req[depth].order;
             local.preferred_nid = slot->req[depth].preferred_nid;
+            local.stack_id = slot->req[depth].stack_id;
             slot->depth = depth;
             paired = 1;
         }
@@ -874,6 +888,7 @@ int handle_page_alloc_exit(struct pt_regs *ctx)
             rec_local.gfp_flags = local.gfp_flags;
             rec_local.order = local.order;
             rec_local.preferred_nid = local.preferred_nid;
+            rec_local.stack_id = local.stack_id;
         } else {
             /*
              * 未配对：请求参数不可知。用哨兵显式标记，绝不能用 0——
@@ -883,6 +898,7 @@ int handle_page_alloc_exit(struct pt_regs *ctx)
             rec_local.gfp_flags = 0;
             rec_local.order = KM_PAGE_FAIL_ORDER_UNKNOWN;
             rec_local.preferred_nid = -1;
+            rec_local.stack_id = -1;
         }
         rec_local.pid = pid_tgid >> 32;
         rec_local.tid = (__u32)pid_tgid;

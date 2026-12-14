@@ -18,6 +18,7 @@
  * 端到端验证由 `python3 -m json.tool` 完成。
  */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -1355,13 +1356,30 @@ static void test_page_fail_json(void)
             ev.preferred_nid = -1;
             ev.pid = 1000;
             ev.tid = 1001 + (uint32_t)i;
+            if (i == 0)
+                ev.stack_id = 42;
             page_fail_stats_on_event(&c.page_fail, &ev);
         }
     }
+    /*
+     * 模拟采集端已符号化的失败栈：验证 JSON 同时输出 stack_id 与 stack 文本。
+     * 真实路径由 cli_collect 在会话落盘前填充。
+     */
+    c.page_fail.sample_stacks = calloc(KM_PAGE_FAIL_SAMPLE_CAPACITY,
+                                       KM_PAGE_FAIL_STACK_TEXT);
+    CHECK(c.page_fail.sample_stacks != NULL, "分配失败栈文本数组");
+    if (c.page_fail.sample_stacks)
+        snprintf(c.page_fail.sample_stacks[0],
+                 KM_PAGE_FAIL_STACK_TEXT, "func_a <- func_b");
     CHECK(report_render_section(&c, REPORT_SECTION_PAGE_FAIL, &sb) == 0,
           "采集后按节渲染成功");
     j = strbuf_cstr(&sb);
     CHECK(strstr(j, "\"measured\": true") != NULL, "采集后 measured=true");
+    CHECK(strstr(j, "\"stack_min_order\": 4") != NULL,
+          "记录失败栈的 Order 门槛");
+    CHECK(strstr(j, "\"stack_id\": 42") != NULL, "样本含 stack_id");
+    CHECK(strstr(j, "\"stack\": \"func_a <- func_b\"") != NULL,
+          "样本含符号化调用栈");
     CHECK(strstr(j, "\"total\": 3") != NULL, "失败总次数精确为 3");
     CHECK(strstr(j, "\"symbol\": \"__alloc_pages_noprof\"") != NULL,
           "记录实际探测到的符号");
@@ -1440,6 +1458,7 @@ static void test_page_fail_json(void)
     }
 
     /* 情形 3：样本环满 —— 必须如实报告覆盖了多少条 */
+    page_fail_stats_free_stacks(&c.page_fail);
     page_fail_stats_init(&c.page_fail);
     c.page_fail.measured = 1;
     c.page_fail.attach_ok = 1;

@@ -68,7 +68,7 @@
 #endif
 
 /*
- * 单条失败记录（Ring Buffer 记录，32 字节，8 字节对齐，无隐式填充）。
+ * 单条失败记录（Ring Buffer 记录，40 字节，8 字节对齐，无隐式填充）。
  *
  * 字段顺序不可随意调整：Ring Buffer 记录必须保持 8 字节对齐。
  *   timestamp_ns   : 单调时钟纳秒，与 km_mem_event / Buddy 帧同源（§14.1）
@@ -76,12 +76,18 @@
  *   order          : 请求的 Order；KM_PAGE_FAIL_ORDER_UNKNOWN 表示未配对到入口
  *   preferred_nid  : 请求偏好 NUMA 节点；负数表示未指定
  *   pid / tid      : 事件发生时上下文
+ *   stack_id       : 请求侧调用栈（入口 kprobe 采集）；-1 表示未采集
+ *   reserved       : 对齐保留位，必须为 0（保持记录 8 字节对齐）
+ *
+ * 调用栈只在 Order >= KM_PAGE_FAIL_STACK_MIN_ORDER 时采集：
+ * 每次分配入口都 unwind 内核栈的开销过大，而高阶分配本身很少。
+ * 低阶失败的 stack_id 恒为 -1，报告必须显示"未采集"而不是空栈。
  *
  * 不记录最终 Zone / 迁移类型：失败时分配器返回 NULL，没有 page 指针，
  * 这些信息在失败路径上不存在，编造会变成"看似精确的错误结论"。
  * 实际附加的入口符号记录在 page_fail_stats.symbol_kind（用户态已知）。
  *
- * 尺寸 32 字节：两个 __u64（16）+ 四个 __u32（16），无填充。
+ * 尺寸 40 字节：两个 __u64（16）+ 六个 __u32（24），无填充。
  */
 struct km_page_fail_event {
     __u64 timestamp_ns;
@@ -90,7 +96,22 @@ struct km_page_fail_event {
     __s32 preferred_nid;
     __u32 pid;
     __u32 tid;
+    __s32 stack_id;
+    __u32 reserved;
 };
+
+/*
+ * 调用栈采集门槛：只有 Order >= 该值的失败请求才在入口抓栈。
+ *
+ * 为什么不是所有 Order：入口 kprobe 对每一次分配都要执行，
+ * 每次都 unwind 内核栈会让高频 Order 0 分配产生不可接受的开销。
+ * 高阶分配（>=4）数量少、失败后果重，是"失败调用栈"最值得采的部分。
+ * 低阶失败的 stack_id 为 -1，UI/报告必须显示"未采集"。
+ */
+#define KM_PAGE_FAIL_STACK_MIN_ORDER 4
+
+/* 单条失败样本的符号化调用栈文本长度（落盘用，约 10~12 帧）。 */
+#define KM_PAGE_FAIL_STACK_TEXT 512
 
 /*
  * 入口暂存栈深：入口探针把请求压栈，返回探针弹栈配对。
@@ -102,8 +123,8 @@ struct km_page_fail_event {
  * 为什么从 4 提到 8：真机重负载（4 进程 × 256 MiB 触发交换/回收）
  * 实测 16% 的入口因栈满被丢弃、约 65% 的分配配不到请求参数
  * （若此时发生失败，就只能计入"参数缺失"）。
- * 8 层把 map value 从 72 字节增到 136 字节，4096 个 tid 槽共约 557 KB，
- * 仍满足 §19.1 的有界要求。
+ * 8 层本身把 map value 从 72 字节增到 136 字节；加入 stack_id 后
+ * 为 200 字节，4096 个 tid 槽共约 800 KB，仍满足 §19.1 的有界要求。
  */
 #define KM_PAGE_FAIL_DEPTH 8
 
@@ -296,6 +317,15 @@ struct page_fail_stats {
     uint64_t samples_dropped;
     struct km_page_fail_event samples[KM_PAGE_FAIL_SAMPLE_CAPACITY];
 
+    /*
+     * 符号化后的失败调用栈，与 samples[] 下标一一对应。
+     *
+     * 为什么不在 samples 里直接放字符串：samples 是 Ring Buffer 记录
+     * 的副本，BPF 侧结构必须保持定长；栈文本只在用户态符号化后生成。
+     * 指针为 NULL 表示本次会话尚未符号化（或加载符号表失败）。
+     */
+    char (*sample_stacks)[KM_PAGE_FAIL_STACK_TEXT];
+
     /* 首末失败时刻；total == 0 时无意义，用 has_timestamps 标记 */
     int has_timestamps;
     uint64_t first_ts_ns;
@@ -350,6 +380,9 @@ void page_fail_stats_init(struct page_fail_stats *out);
 /* 记录一条失败事件（由 Ring Buffer 回调调用）。时间戳为 0 时计入异常并丢弃。 */
 void page_fail_stats_on_event(struct page_fail_stats *out,
                              const struct km_page_fail_event *ev);
+
+/* 释放 sample_stacks（符号化文本数组）；可重复调用。 */
+void page_fail_stats_free_stacks(struct page_fail_stats *s);
 
 /*
  * 覆盖时长（秒），用于判断"观测窗口是否足以谈失败率"。

@@ -36,6 +36,7 @@
 #include "capability.h"
 #include "common.h"
 #include "json.h"
+#include "page_fail.h"
 #include "session.h"
 #include "strbuf.h"
 
@@ -1363,39 +1364,376 @@ static const char *json_member_str(const struct json_node *obj, const char *key,
     return json_string(json_member(obj, key), def);
 }
 
-static void show_conclusion(const char *session_dir, const char *id)
+/* 读取进程名用于“申请高阶页的进程”；进程已退出时回退为 pid。 */
+static void proc_comm(unsigned pid, char *out, size_t len)
 {
-    char path[KM_SESSION_PATH_LEN];
+    char path[64];
+    FILE *fp;
+
+    if (!out || len == 0)
+        return;
+    out[0] = '\0';
+    snprintf(path, sizeof(path), "/proc/%u/comm", pid);
+    fp = fopen(path, "r");
+    if (fp) {
+        if (fgets(out, (int)len, fp))
+            out[strcspn(out, "\r\n")] = '\0';
+        fclose(fp);
+    }
+    if (!out[0])
+        snprintf(out, len, "pid:%u", pid);
+}
+
+struct pf_pid_row {
+    unsigned pid;
+    unsigned count;
+    unsigned max_order;
+    const char *gfp;
+    int nid;
+};
+
+/*
+ * 页面分配失败面板：把“失败总数 / Order / 进程 / 调用栈”放在同一屏。
+ *
+ * 数据边界必须显示出来：
+ *   - 只有失败请求有记录（成功的高阶分配不采）；
+ *   - 调用栈只在 Order >= stack_min_order 时采集；
+ *   - 样本是环形缓冲，超过容量只保留最近 N 条。
+ */
+static void show_page_fail_panel(const char *session_path)
+{
     char file[KM_SESSION_PATH_LEN + 32];
     struct json_doc doc;
     const struct json_node *root;
-    const struct json_node *findings;
-    uint64_t alloc = 0, fre = 0, active = 0, dup = 0, unm = 0, reuse = 0;
-    uint32_t bits = 0;
-    double wall = 0.0, collect = 0.0, span = 0.0;
-    char state[32] = "UNKNOWN";
-    char level[32] = "none";
-    char lines[6][256];
-    int nlines = 0;
-    int bulk, stacks, cache, suggest_cache = 0;
-    size_t i;
+    const struct json_node *pf;
+    const struct json_node *samples;
+    const struct json_node *hist;
+    uint64_t total;
+    uint64_t kept;
+    uint64_t dropped;
+    uint64_t min_order;
+    int measured;
+    int attach_ok;
 
-    snprintf(path, sizeof(path), "%s/%s", session_dir, id);
+    snprintf(file, sizeof(file), "%s/page_fail.json", session_path);
+    memset(&doc, 0, sizeof(doc));
 
-    screen_clear();
-    ui_top("会话概览");
-    {
-        char idbuf[128];
-
-        snprintf(idbuf, sizeof(idbuf), "会话 %s", id);
-        ui_line(idbuf);
+    ui_top("页面分配失败");
+    if (json_parse_file(&doc, file) != 0) {
+        ui_line("（page_fail.json 不可用）");
+        ui_bottom();
+        json_destroy(&doc);
+        return;
     }
 
-    /* 元数据：三个时长与数据源 */
-    snprintf(file, sizeof(file), "%s/meta.json", path);
-    memset(&doc, 0, sizeof(doc));
-    if (json_parse_file(&doc, file) == 0) {
-        root = json_root(&doc);
+    root = json_root(&doc);
+    pf = json_get(root, "page_fail");
+    if (!pf) {
+        ui_line("（缺少 page_fail 段）");
+        ui_bottom();
+        json_destroy(&doc);
+        return;
+    }
+
+    measured = json_bool_lenient(json_member(pf, "measured"), 0);
+    attach_ok = json_bool_lenient(json_member(pf, "attach_ok"), 0);
+
+    if (!measured) {
+        ui_line("未采集：未启用 --page-fail");
+        ui_line("影响：高阶页失败没有证据，Buddy 只能给风险信号");
+        ui_line("CMA 分配失败：未实现（仅 CmaTotal/CmaFree）");
+        ui_bottom();
+        json_destroy(&doc);
+        return;
+    }
+    if (!attach_ok) {
+        const struct json_node *diag = json_member(pf, "diagnostics");
+        const char *err = diag
+                              ? json_string(json_member(diag, "error"), "")
+                              : "";
+
+        ui_line("已配置采集，但探针未能附加");
+        if (err[0]) {
+            snprintf(file, sizeof(file), "原因: %.200s", err);
+            ui_wrap(file);
+        }
+        ui_bottom();
+        json_destroy(&doc);
+        return;
+    }
+
+    total = json_uint(json_member(pf, "total"), 0);
+    kept = json_uint(json_member(pf, "samples_kept"), 0);
+    dropped = json_uint(json_member(pf, "samples_dropped"), 0);
+    min_order = json_uint(json_member(pf, "stack_min_order"),
+                          KM_PAGE_FAIL_STACK_MIN_ORDER);
+    samples = json_member(pf, "samples");
+
+    {
+        char buf[192];
+
+        snprintf(buf, sizeof(buf),
+                 "失败总数 %llu   观测 %llu 秒   样本 %llu 条",
+                 (unsigned long long)total,
+                 (unsigned long long)json_uint(
+                     json_member(pf, "covered_seconds"), 0),
+                 (unsigned long long)kept);
+        ui_line(buf);
+        if (dropped > 0)
+            ui_wrap("样本环已满：更早的失败样本被覆盖，仅保留最近样本");
+    }
+
+    hist = json_member(pf, "order_histogram");
+    if (hist) {
+        const struct json_member *m;
+        char buf[256];
+        size_t used = 0;
+        int shown = 0;
+
+        buf[0] = '\0';
+        for (m = json_object_first(hist); m; m = m->next) {
+            uint64_t c = json_uint(m->value, 0);
+            int n;
+
+            if (!m->key || c == 0 || strcmp(m->key, "empty") == 0)
+                continue;
+            if (shown >= 6) {
+                n = snprintf(buf + used, sizeof(buf) - used, " ...");
+                if (n > 0)
+                    used += (size_t)n;
+                break;
+            }
+            n = snprintf(buf + used, sizeof(buf) - used, " Order %s=%llu",
+                         m->key, (unsigned long long)c);
+            if (n < 0 || (size_t)n >= sizeof(buf) - used)
+                break;
+            used += (size_t)n;
+            shown++;
+        }
+        if (shown == 0)
+            snprintf(buf, sizeof(buf), " （无带参数的失败样本）");
+        ui_line(buf);
+    }
+
+    {
+        char buf[256];
+        int64_t kp_listed = json_int(json_member(pf, "kprobe_listed"), -1);
+        int64_t selftest = json_int(json_member(pf, "selftest_entry"), -1);
+
+        snprintf(buf, sizeof(buf),
+                 "参数缺失 %llu   入口 %llu   入口漏配对 %llu   栈溢出 %llu",
+                 (unsigned long long)json_uint(
+                     json_member(pf, "unattributed_failures"), 0),
+                 (unsigned long long)json_uint(json_member(pf, "entry_seen"),
+                                               0),
+                 (unsigned long long)json_uint(json_member(pf, "entry_missed"),
+                                               0),
+                 (unsigned long long)json_uint(
+                     json_member(pf, "stack_overflow"), 0));
+        ui_wrap(buf);
+
+        if (kp_listed >= 0 || selftest >= 0) {
+            char listed[32];
+            char self[32];
+
+            if (kp_listed >= 0)
+                snprintf(listed, sizeof(listed), "%lld/%lld",
+                         (long long)kp_listed,
+                         (long long)json_int(
+                             json_member(pf, "kprobe_expected"), 0));
+            else
+                km_strlcpy(listed, "未核对", sizeof(listed));
+            if (selftest >= 0)
+                snprintf(self, sizeof(self), "%lld", (long long)selftest);
+            else
+                km_strlcpy(self, "未核对", sizeof(self));
+            snprintf(buf, sizeof(buf), "探针: 内核条目 %s   启动自检入口 %s",
+                     listed, self);
+            ui_wrap(buf);
+        }
+
+        if (json_bool_lenient(json_member(pf, "synthetic"), 0)) {
+            snprintf(buf, sizeof(buf),
+                     "合成注入 %llu 条：只验证记录与上报链路，不是真实失败证据",
+                     (unsigned long long)json_uint(
+                         json_member(pf, "synthetic_injected"), 0));
+            ui_wrap(buf);
+        }
+    }
+
+    {
+        struct pf_pid_row rows[16];
+        size_t nrows = 0;
+        size_t n = json_array_size(samples);
+        size_t i;
+
+        for (i = 0; i < n; i++) {
+            const struct json_node *s = json_array_at(samples, i);
+            uint64_t order = json_uint(json_member(s, "order"), 0);
+            uint64_t pid = json_uint(json_member(s, "pid"), 0);
+            size_t k;
+
+            if (order < min_order || order == KM_PAGE_FAIL_ORDER_UNKNOWN)
+                continue;
+            for (k = 0; k < nrows; k++) {
+                if (rows[k].pid == pid)
+                    break;
+            }
+            if (k == nrows) {
+                if (nrows >= sizeof(rows) / sizeof(rows[0]))
+                    continue;
+                rows[nrows].pid = (unsigned)pid;
+                rows[nrows].count = 0;
+                rows[nrows].max_order = 0;
+                rows[nrows].gfp = json_member_str(s, "gfp_flags", "?");
+                rows[nrows].nid = (int)json_int(json_member(s,
+                                                            "preferred_nid"),
+                                                -1);
+                nrows++;
+            }
+            rows[k].count++;
+            if (order > rows[k].max_order)
+                rows[k].max_order = (unsigned)order;
+        }
+
+        /* 按次数降序（行数很少，选择排序足够） */
+        for (i = 0; i + 1 < nrows; i++) {
+            size_t best = i;
+            size_t k;
+
+            for (k = i + 1; k < nrows; k++) {
+                if (rows[k].count > rows[best].count)
+                    best = k;
+            }
+            if (best != i) {
+                struct pf_pid_row tmp = rows[i];
+                rows[i] = rows[best];
+                rows[best] = tmp;
+            }
+        }
+
+        if (nrows == 0) {
+            snprintf(file, sizeof(file),
+                     "高阶页失败请求：样本中没有 Order>=%llu 的失败",
+                     (unsigned long long)min_order);
+            ui_line(file);
+        } else {
+            char buf[192];
+
+            snprintf(buf, sizeof(buf), "高阶页失败请求（Order>=%llu）:",
+                     (unsigned long long)min_order);
+            ui_line(buf);
+            for (i = 0; i < nrows && i < 3; i++) {
+                char comm[64];
+
+                proc_comm(rows[i].pid, comm, sizeof(comm));
+                snprintf(buf, sizeof(buf),
+                         "  PID %u（%.32s）  Order %u  ×%u",
+                         rows[i].pid, comm, rows[i].max_order, rows[i].count);
+                ui_line(buf);
+                snprintf(buf, sizeof(buf), "       GFP %.14s   NID %d",
+                         rows[i].gfp ? rows[i].gfp : "?",
+                         rows[i].nid);
+                ui_line(buf);
+            }
+            if (nrows > 3) {
+                snprintf(buf, sizeof(buf), "  …… 另有 %zu 个进程",
+                         nrows - 3);
+                ui_line(buf);
+            }
+        }
+    }
+
+    {
+        size_t n = json_array_size(samples);
+        size_t i;
+        int shown = 0;
+
+        for (i = n; i > 0 && shown < 2; i--) {
+            const struct json_node *s = json_array_at(samples, i - 1);
+            const char *st = json_string(json_member(s, "stack"), "");
+
+            if (!st[0])
+                continue;
+            if (shown == 0)
+                ui_line("失败调用栈（最近样本）:");
+            snprintf(file, sizeof(file), "  Order %llu / pid %llu:",
+                     (unsigned long long)json_uint(json_member(s, "order"), 0),
+                     (unsigned long long)json_uint(json_member(s, "pid"), 0));
+            ui_line(file);
+            ui_wrap(st);
+            shown++;
+        }
+        if (shown == 0) {
+            snprintf(file, sizeof(file),
+                     "失败调用栈：未采集（仅 Order>=%llu；或栈获取失败）",
+                     (unsigned long long)min_order);
+            ui_wrap(file);
+        }
+    }
+
+    ui_line("数据边界：只统计失败请求；成功的高阶分配不记录");
+    ui_line("CMA 分配失败：未实现（仅能力探测，不做结论）");
+    ui_bottom();
+    json_destroy(&doc);
+}
+
+
+/* ------------------------------------------------------------------ */
+/* 会话数据面板：六页诊断视图，n/p 翻页，q 返回                         */
+/* ------------------------------------------------------------------ */
+
+#define TUI_PAGE_COUNT 6
+
+struct data_pages {
+    const char *session_dir;
+    const char *id;
+    char a_id[KM_SESSION_ID_LEN];
+    int has_a;
+};
+
+static int tui_load_json(struct json_doc *doc, const char *dir,
+                         const char *name)
+{
+    char file[KM_SESSION_PATH_LEN + 32];
+
+    snprintf(file, sizeof(file), "%s/%s", dir, name);
+    memset(doc, 0, sizeof(*doc));
+    return json_parse_file(doc, file);
+}
+
+static const char *page_title(int page)
+{
+    static const char *const titles[TUI_PAGE_COUNT] = {
+        "会话与配对",
+        "高阶页失败",
+        "活动对象路径",
+        "生命周期 · 质量 · Buddy",
+        "诊断建议",
+        "历史会话对比"
+    };
+
+    if (page < 0 || page >= TUI_PAGE_COUNT)
+        return "";
+    return titles[page];
+}
+
+/* 第 1 页：会话元数据 + 分配/释放配对 + 字节不变式 */
+static void page_session(const struct data_pages *st)
+{
+    char path[KM_SESSION_PATH_LEN];
+    struct json_doc doc;
+    char buf[400];
+
+    snprintf(path, sizeof(path), "%s/%s", st->session_dir, st->id);
+
+    ui_top("会话概览");
+    if (tui_load_json(&doc, path, "meta.json") == 0) {
+        const struct json_node *root = json_root(&doc);
+        uint32_t bits;
+        double wall, collect, span;
+        char sources[256];
+
         bits = (uint32_t)json_uint(json_member(root, "data_sources_bits"), 0);
         wall = json_number(json_member(root, "wall_seconds"), 0.0);
         collect = json_number(json_member(root, "collect_seconds"), 0.0);
@@ -1411,163 +1749,457 @@ static void show_conclusion(const char *session_dir, const char *id)
             if (span <= 0.0)
                 span = dur;
         }
-        {
-            char buf[192];
+        session_sources_text(bits, sources, sizeof(sources));
+        ui_line(st->id);
+        snprintf(buf, sizeof(buf),
+                 "运行 %.1f 秒 / 采集 %.1f 秒 / 事件跨度 %.1f 秒",
+                 wall, collect, span);
+        ui_line(buf);
+        snprintf(buf, sizeof(buf), "数据源 %s",
+                 sources[0] ? sources : "（未记录）");
+        ui_wrap(buf);
+        json_destroy(&doc);
+    } else {
+        ui_wrap("meta.json 不可用：时长与数据源未知");
+        json_destroy(&doc);
+    }
 
+    if (tui_load_json(&doc, path, "quality.json") == 0) {
+        snprintf(buf, sizeof(buf), "数据质量 %s",
+                 json_string(json_get(json_root(&doc), "quality.state"),
+                             "UNKNOWN"));
+        ui_line(buf);
+        json_destroy(&doc);
+    }
+    ui_bottom();
+
+    ui_top("分配 / 释放配对");
+    if (tui_load_json(&doc, path, "ledger.json") == 0) {
+        const struct json_node *root = json_root(&doc);
+        uint64_t alloc, fre, active, active_b, peak;
+        uint64_t dup, unm, dedup, reuse;
+
+        alloc = json_uint(json_get(root, "ledger.counters.alloc_events"), 0);
+        fre = json_uint(json_get(root, "ledger.counters.free_events"), 0);
+        active = json_uint(json_get(root, "ledger.counters.active_objects"),
+                           0);
+        active_b = json_uint(json_get(root, "ledger.counters.active_bytes"), 0);
+        peak = json_uint(json_get(root, "ledger.counters.peak_active_objects"),
+                         0);
+        dup = json_uint(json_get(root, "ledger.anomalies.duplicate_alloc"), 0);
+        unm = json_uint(json_get(root, "ledger.anomalies.unmatched_free"), 0);
+        dedup = json_uint(json_get(root,
+                                   "ledger.anomalies.double_emit_dropped"),
+                          0);
+        reuse = json_uint(json_get(root, "ledger.anomalies.address_reuse"), 0);
+
+        snprintf(buf, sizeof(buf),
+                 "alloc %llu   free %llu   活动 %llu（%llu 字节）   峰值 %llu",
+                 (unsigned long long)alloc, (unsigned long long)fre,
+                 (unsigned long long)active, (unsigned long long)active_b,
+                 (unsigned long long)peak);
+        ui_wrap(buf);
+        snprintf(buf, sizeof(buf),
+                 "未匹配 %llu   重复 %llu   去重 %llu   复用 %llu",
+                 (unsigned long long)unm, (unsigned long long)dup,
+                 (unsigned long long)dedup, (unsigned long long)reuse);
+        ui_wrap(buf);
+
+        if (json_bool_lenient(json_get(root, "ledger.invariant.ok"), 0)) {
             snprintf(buf, sizeof(buf),
-                     "运行 %.1f 秒 / 采集 %.1f 秒 / 事件跨度 %.1f 秒",
-                     wall, collect, span);
-            ui_line(buf);
+                     "字节不变式 ✓   %llu = %llu − %llu（活动 = 累计分配 − 累计释放）",
+                     (unsigned long long)json_uint(
+                         json_get(root, "ledger.invariant.actual_bytes"), 0),
+                     (unsigned long long)json_uint(
+                         json_get(root, "ledger.counters.total_allocated_bytes"),
+                         0),
+                     (unsigned long long)json_uint(
+                         json_get(root, "ledger.counters.total_freed_bytes"),
+                         0));
+            ui_wrap(buf);
+        } else {
+            ui_wrap("字节不变式 ✗  活动字节与累计差额不符：账本指标不可用于结论");
         }
         json_destroy(&doc);
     } else {
+        ui_wrap("ledger.json 不可用：未采集或会话损坏");
         json_destroy(&doc);
-        ui_line("（meta.json 不可用）");
+    }
+    ui_bottom();
+}
+
+/* 第 3 页：活动字节 Top 5（需要 --stacks 才有数据） */
+static void page_stacks(const struct data_pages *st)
+{
+    char path[KM_SESSION_PATH_LEN];
+    struct json_doc doc;
+    char buf[400];
+
+    snprintf(path, sizeof(path), "%s/%s", st->session_dir, st->id);
+
+    if (tui_load_json(&doc, path, "stacks.json") != 0) {
+        ui_top("分配路径（--stacks）");
+        ui_wrap("stacks.json 不可用：会话未记录调用栈数据");
+        ui_bottom();
+        json_destroy(&doc);
+        return;
     }
 
-    /* 质量 */
-    snprintf(file, sizeof(file), "%s/quality.json", path);
-    memset(&doc, 0, sizeof(doc));
-    if (json_parse_file(&doc, file) == 0) {
-        char buf[192];
-        double loss = 0.0;
+    {
+        const struct json_node *root = json_root(&doc);
+        const struct json_node *node = json_get(root, "stacks");
+        const struct json_node *fps = json_member(node, "fingerprints");
+        size_t n_fp = json_array_size(fps);
+        uint64_t with_stack;
+        uint64_t missing;
+        uint64_t overflow;
+        size_t picked[5];
+        size_t npick = 0;
+        size_t rank;
 
-        root = json_root(&doc);
-        km_strlcpy(state, json_member_str(json_get(root, "quality"), "state",
-                                          "UNKNOWN"),
-                   sizeof(state));
-        loss = json_number(json_get(root, "quality.loss_ratio"), 0.0);
+        ui_top("指纹汇总");
+        if (!json_bool_lenient(json_member(node, "enabled"), 0)) {
+            ui_wrap("未启用调用栈：无法回答“哪条分配路径在增长”");
+            ui_wrap("启用方式：下一次采集加 --stacks");
+            ui_bottom();
+            json_destroy(&doc);
+            return;
+        }
+
+        with_stack = json_uint(json_member(node, "alloc_with_stack"), 0);
+        missing = json_uint(json_member(node, "alloc_without_stack"), 0);
+        overflow = json_uint(json_member(node, "overflow_alloc_events"), 0);
+
         snprintf(buf, sizeof(buf),
-                 "数据质量: %s   事件丢失率: %.2f%%（原因见下方证据）",
-                 state, loss * 100.0);
+                 "路径 %zu   活动对象 %llu   活动字节 %llu   溢出 %llu",
+                 n_fp,
+                 (unsigned long long)json_uint(
+                     json_member(node, "active_objects_total"), 0),
+                 (unsigned long long)json_uint(
+                     json_member(node, "active_bytes_total"), 0),
+                 (unsigned long long)overflow);
+        ui_wrap(buf);
+        if (with_stack + missing > 0) {
+            snprintf(buf, sizeof(buf), "栈获取成功 %llu / 缺失 %llu（%.2f%%）",
+                     (unsigned long long)with_stack,
+                     (unsigned long long)missing,
+                     (double)with_stack * 100.0 /
+                         (double)(with_stack + missing));
+            ui_line(buf);
+        }
+        if (overflow > 0)
+            ui_wrap("注意：有分配因路径数上限未入账，活动字节合计偏小");
+        ui_bottom();
+
+        ui_top("活动字节 Top 5");
+        for (rank = 0; rank < 5; rank++) {
+            size_t best = 0;
+            uint64_t best_bytes = 0;
+            int first = 1;
+            size_t i;
+
+            if (rank >= n_fp)
+                break;
+            for (i = 0; i < n_fp; i++) {
+                const struct json_node *f = json_array_at(fps, i);
+                uint64_t bytes;
+                size_t k;
+                int used = 0;
+
+                for (k = 0; k < npick; k++) {
+                    if (picked[k] == i) {
+                        used = 1;
+                        break;
+                    }
+                }
+                if (used)
+                    continue;
+                bytes = json_uint(json_member(f, "active_bytes"), 0);
+                if (first || bytes > best_bytes) {
+                    best = i;
+                    best_bytes = bytes;
+                    first = 0;
+                }
+            }
+            if (first)
+                break;
+            picked[npick++] = best;
+
+            {
+                const struct json_node *f = json_array_at(fps, best);
+                const char *stack = json_member_str(f, "stack", "");
+                int has_growth = json_bool_lenient(
+                    json_member(f, "has_window_growth"), 0);
+                uint64_t objs = json_uint(json_member(f, "active_objects"),
+                                          0);
+
+                if (has_growth)
+                    snprintf(buf, sizeof(buf),
+                             "%zu. %llu 对象 / %llu 字节 / 窗口增长 %+lld",
+                             rank + 1, (unsigned long long)objs,
+                             (unsigned long long)best_bytes,
+                             (long long)json_int(
+                                 json_member(f, "window_growth"), 0));
+                else
+                    snprintf(buf, sizeof(buf),
+                             "%zu. %llu 对象 / %llu 字节 / 窗口增长 未计算",
+                             rank + 1, (unsigned long long)objs,
+                             (unsigned long long)best_bytes);
+                ui_line(buf);
+                if (stack[0])
+                    ui_wrap(stack);
+                else
+                    ui_wrap("（该路径没有符号化文本）");
+            }
+        }
+        if (n_fp == 0)
+            ui_line("（没有任何指纹：会话内未观察到带栈的分配）");
+        ui_bottom();
+    }
+    json_destroy(&doc);
+}
+
+/* 第 4 页：生命周期异常 + 质量与漏采 + Buddy 趋势 */
+static void page_health(const struct data_pages *st)
+{
+    char path[KM_SESSION_PATH_LEN];
+    struct json_doc doc;
+    char buf[400];
+
+    snprintf(path, sizeof(path), "%s/%s", st->session_dir, st->id);
+
+    ui_top("生命周期异常");
+    if (tui_load_json(&doc, path, "ledger.json") == 0) {
+        const struct json_node *a =
+            json_get(json_root(&doc), "ledger.anomalies");
+
+        snprintf(buf, sizeof(buf),
+                 "duplicate %llu   double_emit %llu   unmatched %llu   reuse %llu",
+                 (unsigned long long)json_uint(
+                     json_member(a, "duplicate_alloc"), 0),
+                 (unsigned long long)json_uint(
+                     json_member(a, "double_emit_dropped"), 0),
+                 (unsigned long long)json_uint(
+                     json_member(a, "unmatched_free"), 0),
+                 (unsigned long long)json_uint(
+                     json_member(a, "address_reuse"), 0));
+        ui_wrap(buf);
+        snprintf(buf, sizeof(buf),
+                 "capacity %llu   zero_size %llu   invalid %llu",
+                 (unsigned long long)json_uint(
+                     json_member(a, "capacity_exceeded"), 0),
+                 (unsigned long long)json_uint(
+                     json_member(a, "zero_size_alloc"), 0),
+                 (unsigned long long)json_uint(
+                     json_member(a, "invalid_events"), 0));
+        ui_wrap(buf);
+        json_destroy(&doc);
+    } else {
+        ui_wrap("ledger.json 不可用");
+        json_destroy(&doc);
+    }
+    ui_bottom();
+
+    ui_top("质量与漏采");
+    if (tui_load_json(&doc, path, "quality.json") == 0) {
+        const struct json_node *q = json_get(json_root(&doc), "quality");
+        const struct json_node *reasons = json_member(q, "reasons");
+        const char *state = json_member_str(q, "state", "UNKNOWN");
+        size_t i;
+
+        if (json_bool_lenient(json_member(q, "has_loss_ratio"), 0))
+            snprintf(buf, sizeof(buf), "状态 %s   事件丢失率 %.2f%%", state,
+                     json_number(json_member(q, "loss_ratio"), 0.0) * 100.0);
+        else
+            snprintf(buf, sizeof(buf), "状态 %s   事件丢失率 未评估", state);
         ui_line(buf);
+        for (i = 0; i < json_array_size(reasons) && i < 3; i++) {
+            snprintf(buf, sizeof(buf), "- %s",
+                     json_string(json_array_at(reasons, i), ""));
+            ui_wrap(buf);
+        }
+        json_destroy(&doc);
+    } else {
+        ui_wrap("quality.json 不可用：质量状态未知");
+        json_destroy(&doc);
+    }
+    if (tui_load_json(&doc, path, "stats.json") == 0) {
+        const struct json_node *root = json_root(&doc);
+
+        snprintf(buf, sizeof(buf),
+                 "队列丢弃 %llu   结构不匹配 %llu   未知类型 %llu",
+                 (unsigned long long)json_uint(
+                     json_get(root, "stats.userspace.queue_drop"), 0),
+                 (unsigned long long)json_uint(
+                     json_get(root, "stats.transport.event_size_mismatch"), 0),
+                 (unsigned long long)json_uint(
+                     json_get(root, "stats.transport.unknown_type"), 0));
+        ui_wrap(buf);
+        if (json_bool_lenient(
+                json_get(root, "stats.kernel.submit_fail_readable"), 0)) {
+            snprintf(buf, sizeof(buf), "内核侧提交失败 %llu",
+                     (unsigned long long)json_uint(
+                         json_get(root, "stats.kernel.submit_fail"), 0));
+            ui_line(buf);
+        } else {
+            ui_wrap("内核侧提交失败：不可读（不是 0）");
+        }
         json_destroy(&doc);
     } else {
         json_destroy(&doc);
     }
     ui_bottom();
 
-    /* 账本 */
-    snprintf(file, sizeof(file), "%s/ledger.json", path);
-    memset(&doc, 0, sizeof(doc));
-    if (json_parse_file(&doc, file) == 0) {
-        char buf[192];
+    ui_top("Buddy 页面资源");
+    if (tui_load_json(&doc, path, "buddy.json") == 0) {
+        const struct json_node *root = json_root(&doc);
+        const struct json_node *b = json_get(root, "buddy");
+        const struct json_node *r = json_member(b, "risk");
 
-        root = json_root(&doc);
-        alloc = json_uint(json_get(root, "ledger.counters.alloc_events"), 0);
-        fre = json_uint(json_get(root, "ledger.counters.free_events"), 0);
-        active = json_uint(json_get(root, "ledger.counters.active_objects"), 0);
-        dup = json_uint(json_get(root,
-                                 "ledger.anomalies.duplicate_alloc"), 0);
-        unm = json_uint(json_get(root,
-                                 "ledger.anomalies.unmatched_free"), 0);
-        reuse = json_uint(json_get(root,
-                                   "ledger.anomalies.address_reuse"), 0);
-        ui_top("对象账本");
-        snprintf(buf, sizeof(buf),
-                 "alloc %llu   free %llu   活动 %llu   重复 %llu   未匹配 %llu   复用 %llu",
-                 (unsigned long long)alloc, (unsigned long long)fre,
-                 (unsigned long long)active, (unsigned long long)dup,
-                 (unsigned long long)unm, (unsigned long long)reuse);
-        ui_wrap(buf);
-        ui_bottom();
-        json_destroy(&doc);
-    } else {
-        json_destroy(&doc);
-    }
+        if (!json_bool_lenient(json_member(b, "enabled"), 0)) {
+            ui_wrap("未采集：Buddy 快照未启用");
+        } else {
+            const char *why;
 
-    /* 页面风险 */
-    snprintf(file, sizeof(file), "%s/buddy.json", path);
-    memset(&doc, 0, sizeof(doc));
-    if (json_parse_file(&doc, file) == 0) {
-        char buf[300];
-
-        root = json_root(&doc);
-        km_strlcpy(level,
-                   json_string(json_get(root, "buddy.risk.level"), "none"),
-                   sizeof(level));
-        snprintf(buf, sizeof(buf), "高阶页风险: %s", level);
-        ui_top("页面状态");
-        ui_line(buf);
-        {
-            const char *lim = json_string(
-                json_get(root, "buddy.risk.limitation"), "");
-            if (lim[0]) {
-                snprintf(buf, sizeof(buf), "  限制: %.240s", lim);
+            snprintf(buf, sizeof(buf),
+                     "风险 %s   总空闲 %s   快照 %llu 帧   解析失败 %llu",
+                     json_member_str(r, "level", "none"),
+                     json_member_str(r, "total_trend", "stable"),
+                     (unsigned long long)json_uint(
+                         json_member(b, "sample_count"), 0),
+                     (unsigned long long)json_uint(
+                         json_member(b, "parse_failures"), 0));
+            ui_wrap(buf);
+            snprintf(buf,
+                     sizeof(buf),
+                     "%s/%s Order>=%llu   %llu → %llu（Δ %lld）   连续下降 %llu/%llu 步",
+                     json_member_str(r, "node_name", "?"),
+                     json_member_str(r, "zone_name", "?"),
+                     (unsigned long long)json_uint(
+                         json_member(r, "from_order"), 0),
+                     (unsigned long long)json_uint(
+                         json_member(r, "start_blocks"), 0),
+                     (unsigned long long)json_uint(
+                         json_member(r, "end_blocks"), 0),
+                     (long long)json_int(json_member(r, "delta"), 0),
+                     (unsigned long long)json_uint(
+                         json_member(r, "consecutive_declines"), 0),
+                     (unsigned long long)json_uint(json_member(r, "steps"),
+                                                   0));
+            ui_wrap(buf);
+            why = json_member_str(r, "rationale", "");
+            if (why[0]) {
+                snprintf(buf, sizeof(buf), "依据 %s", why);
                 ui_wrap(buf);
             }
+            ui_wrap("口径：Buddy 只给风险信号；没有失败证据不做因果结论");
         }
-        ui_bottom();
         json_destroy(&doc);
     } else {
+        ui_wrap("buddy.json 不可用：未采集或会话损坏");
+        json_destroy(&doc);
+    }
+    ui_bottom();
+}
+
+/* 第 5 页：规则证据 + 确定性建议 + 下一步命令 */
+static void page_verdict(const struct data_pages *st)
+{
+    char path[KM_SESSION_PATH_LEN];
+    struct json_doc doc;
+    char buf[600];
+    uint64_t alloc = 0, fre = 0, dup = 0, unm = 0, active = 0;
+    uint32_t bits = 0;
+    char state[32] = "UNKNOWN";
+    char lines[6][256];
+    int bulk, stacks, cache, suggest_cache = 0;
+    int nlines;
+    size_t i;
+
+    snprintf(path, sizeof(path), "%s/%s", st->session_dir, st->id);
+
+    if (tui_load_json(&doc, path, "meta.json") == 0) {
+        bits = (uint32_t)json_uint(
+            json_member(json_root(&doc), "data_sources_bits"), 0);
+        json_destroy(&doc);
+    }
+    if (tui_load_json(&doc, path, "ledger.json") == 0) {
+        const struct json_node *root = json_root(&doc);
+
+        alloc = json_uint(json_get(root, "ledger.counters.alloc_events"), 0);
+        fre = json_uint(json_get(root, "ledger.counters.free_events"), 0);
+        active = json_uint(json_get(root, "ledger.counters.active_objects"),
+                           0);
+        dup = json_uint(json_get(root, "ledger.anomalies.duplicate_alloc"), 0);
+        unm = json_uint(json_get(root, "ledger.anomalies.unmatched_free"), 0);
+        json_destroy(&doc);
+    }
+    if (tui_load_json(&doc, path, "quality.json") == 0) {
+        km_strlcpy(state,
+                   json_string(json_get(json_root(&doc), "quality.state"),
+                               "UNKNOWN"),
+                   sizeof(state));
         json_destroy(&doc);
     }
 
-    /* 规则证据/限制/建议 */
-    snprintf(file, sizeof(file), "%s/rules.json", path);
-    memset(&doc, 0, sizeof(doc));
-    if (json_parse_file(&doc, file) == 0) {
-        root = json_root(&doc);
-        findings = json_get(root, "rules.findings");
-        ui_top("规则与限制");
-        if (json_array_size(findings) == 0)
-            ui_line("无规则结论（数据不足或未触发）");
-        for (i = 0; i < json_array_size(findings) && i < 4; i++) {
-            const struct json_node *f = json_array_at(findings, i);
-            const struct json_node *lm;
-            const struct json_node *sg;
-            char buf[300];
+    bulk = (bits & KM_SESSION_SRC_BULK_FREE) ? 1 : 0;
+    stacks = (bits & KM_SESSION_SRC_STACKS) ? 1 : 0;
+    cache = (bits & KM_SESSION_SRC_CACHE_FREE) ? 1 : 0;
+    if (!cache && fre > 0 && (double)unm * 100.0 / (double)fre >= 1.0)
+        suggest_cache = 1;
 
-            snprintf(buf, sizeof(buf), "[%s] %.180s",
+    ui_top("规则与限制");
+    if (tui_load_json(&doc, path, "rules.json") == 0) {
+        const struct json_node *findings =
+            json_get(json_root(&doc), "rules.findings");
+        size_t n = json_array_size(findings);
+
+        if (n == 0)
+            ui_line("无规则结论（数据不足或未触发）");
+        for (i = 0; i < n && i < 3; i++) {
+            const struct json_node *f = json_array_at(findings, i);
+            const struct json_node *lm = json_member(f, "limitations");
+            const struct json_node *sg = json_member(f, "suggested_checks");
+
+            snprintf(buf, sizeof(buf), "[%s] %s",
                      json_member_str(f, "rule_id", "?"),
                      json_member_str(f, "summary", ""));
             ui_wrap(buf);
-            lm = json_member(f, "limitations");
             if (json_array_size(lm) > 0) {
-                snprintf(buf, sizeof(buf), "  限制: %.220s",
+                snprintf(buf, sizeof(buf), "  限制: %s",
                          json_string(json_array_at(lm, 0), ""));
                 ui_wrap(buf);
             }
-            sg = json_member(f, "suggested_checks");
             if (json_array_size(sg) > 0) {
-                snprintf(buf, sizeof(buf), "  建议: %.220s",
+                snprintf(buf, sizeof(buf), "  建议: %s",
                          json_string(json_array_at(sg, 0), ""));
                 ui_wrap(buf);
             }
         }
-        ui_bottom();
+        if (n > 3) {
+            snprintf(buf, sizeof(buf),
+                     "（另有 %zu 条，完整内容见 kmscope report）", n - 3);
+            ui_line(buf);
+        }
         json_destroy(&doc);
     } else {
+        ui_wrap("rules.json 不可用：本次没有规则结论");
         json_destroy(&doc);
     }
+    ui_bottom();
 
-    /* 结论与下一步（确定性建议，不做因果推断） */
-    bulk = (bits & KM_SESSION_SRC_BULK_FREE) ? 1 : 0;
-    stacks = (bits & KM_SESSION_SRC_STACKS) ? 1 : 0;
-    cache = (bits & KM_SESSION_SRC_CACHE_FREE) ? 1 : 0;
-    /* 未匹配释放占比偏高且未补采 cache_free 时，下一步命令带上该开关 */
-    if (!cache && fre > 0 && (double)unm * 100.0 / (double)fre >= 1.0)
-        suggest_cache = 1;
+    ui_top("结论与下一步");
     nlines = live_advisories(alloc, fre, dup, unm, active, 0, bulk, stacks,
                              lines, 6);
-    ui_top("结论与建议");
-    if (strcmp(state, "INCOMPLETE") == 0) {
-        ui_line("本轮数据不完整：不能据此判定泄漏或增长趋势，先修采集条件");
-    } else if (nlines == 0 && strcmp(level, "none") == 0) {
-        ui_line("未发现明显异常线索；如需确认趋势，建议延长观测并开启 --stacks");
-    }
-    for (i = 0; i < (size_t)nlines; i++)
+    if (strcmp(state, "INCOMPLETE") == 0)
+        ui_wrap("本轮数据不完整：不能据此判定泄漏或增长趋势，先修采集条件");
+    else if (nlines == 0)
+        ui_wrap("未发现明显异常线索；如需确认趋势，建议延长观测并开启 --stacks");
+    for (i = 0; i < (size_t)nlines && i < 6; i++)
         ui_wrap(lines[i]);
     if (suggest_cache)
-        ui_wrap("未匹配释放占比偏高：下一次加 --cache-free 补采 kmem_cache_free，"
-                "可确认这些释放是否只是路径未采集");
-    if (strcmp(level, "none") != 0) {
-        char buf[200];
-
-        snprintf(buf, sizeof(buf),
-                 "页面侧存在风险信号（%s）：需要分配失败证据才能进一步归因", level);
-        ui_wrap(buf);
-    }
+        ui_wrap("未匹配释放占比偏高：下一次加 --cache-free 补采 "
+                "kmem_cache_free，可确认这些释放是否只是路径未采集");
     {
         char cmd[1536];
         char exe[512];
@@ -1578,10 +2210,272 @@ static void show_conclusion(const char *session_dir, const char *id)
         snprintf(cmd, sizeof(cmd),
                  "下一步: sudo %s start --duration 60%s%s%s --session-dir %s",
                  bin, stacks ? "" : " --stacks", bulk ? "" : " --bulk-free",
-                 suggest_cache ? " --cache-free" : "", session_dir);
+                 suggest_cache ? " --cache-free" : "", st->session_dir);
         ui_wrap(cmd);
     }
     ui_bottom();
+}
+
+/* 第 6 页：两次会话并排对比（只比同口径指标） */
+struct cmp_side {
+    int ledger_ok;
+    uint64_t dup;
+    uint64_t unm;
+    uint64_t active_bytes;
+    uint64_t active_objs;
+    int quality_ok;
+    char quality[32];
+    int pf_ok;
+    int pf_measured;
+    uint64_t pf_total;
+    int buddy_ok;
+    char buddy_level[24];
+};
+
+static void cmp_load(const char *dir, const char *id, struct cmp_side *out)
+{
+    char path[KM_SESSION_PATH_LEN];
+    struct json_doc doc;
+
+    memset(out, 0, sizeof(*out));
+    km_strlcpy(out->quality, "UNKNOWN", sizeof(out->quality));
+    km_strlcpy(out->buddy_level, "未知", sizeof(out->buddy_level));
+    snprintf(path, sizeof(path), "%s/%s", dir, id);
+
+    if (tui_load_json(&doc, path, "ledger.json") == 0) {
+        const struct json_node *root = json_root(&doc);
+
+        out->ledger_ok = 1;
+        out->dup = json_uint(json_get(root,
+                                      "ledger.anomalies.duplicate_alloc"),
+                             0);
+        out->unm = json_uint(json_get(root, "ledger.anomalies.unmatched_free"),
+                             0);
+        out->active_bytes = json_uint(
+            json_get(root, "ledger.counters.active_bytes"), 0);
+        out->active_objs = json_uint(
+            json_get(root, "ledger.counters.active_objects"), 0);
+        json_destroy(&doc);
+    }
+    if (tui_load_json(&doc, path, "quality.json") == 0) {
+        out->quality_ok = 1;
+        km_strlcpy(out->quality,
+                   json_string(json_get(json_root(&doc), "quality.state"),
+                               "UNKNOWN"),
+                   sizeof(out->quality));
+        json_destroy(&doc);
+    }
+    if (tui_load_json(&doc, path, "page_fail.json") == 0) {
+        const struct json_node *pf = json_get(json_root(&doc), "page_fail");
+
+        out->pf_ok = 1;
+        out->pf_measured = json_bool_lenient(json_member(pf, "measured"), 0);
+        out->pf_total = json_uint(json_member(pf, "total"), 0);
+        json_destroy(&doc);
+    }
+    if (tui_load_json(&doc, path, "buddy.json") == 0) {
+        out->buddy_ok = json_bool_lenient(
+            json_get(json_root(&doc), "buddy.enabled"), 0);
+        km_strlcpy(out->buddy_level,
+                   json_string(json_get(json_root(&doc), "buddy.risk.level"),
+                               "未知"),
+                   sizeof(out->buddy_level));
+        json_destroy(&doc);
+    }
+}
+
+static void cmp_row_u64(const char *label, int a_ok, uint64_t a, int b_ok,
+                        uint64_t b)
+{
+    char av[24], bv[24], dv[32];
+    char buf[200];
+
+    snprintf(av, sizeof(av), "%llu", (unsigned long long)a);
+    snprintf(bv, sizeof(bv), "%llu", (unsigned long long)b);
+    if (!a_ok)
+        km_strlcpy(av, "缺失", sizeof(av));
+    if (!b_ok)
+        km_strlcpy(bv, "缺失", sizeof(bv));
+    if (a_ok && b_ok)
+        snprintf(dv, sizeof(dv), "%+lld",
+                 (long long)b - (long long)a);
+    else
+        km_strlcpy(dv, "—", sizeof(dv));
+    snprintf(buf, sizeof(buf), "%-15s %-12s %-12s %s", label, av, bv, dv);
+    ui_line(buf);
+}
+
+static void page_diff(const struct data_pages *st)
+{
+    struct cmp_side a, b;
+    char buf[300];
+
+    if (!st->has_a) {
+        ui_top("历史会话对比");
+        ui_wrap("尚未选择基线：按 a 从会话列表中选择 A（当前会话为 B）");
+        ui_wrap("只比较同口径指标（账本、质量）；Buddy / 页面失败并排显示，"
+                "不计算差值");
+        ui_bottom();
+        return;
+    }
+
+    cmp_load(st->session_dir, st->a_id, &a);
+    cmp_load(st->session_dir, st->id, &b);
+
+    ui_top("会话 A → B");
+    snprintf(buf, sizeof(buf), "A %.60s", st->a_id);
+    ui_line(buf);
+    snprintf(buf, sizeof(buf), "B %.60s", st->id);
+    ui_line(buf);
+    ui_sep();
+    ui_line("指标            A            B            Δ");
+    cmp_row_u64("duplicate", a.ledger_ok, a.dup, b.ledger_ok, b.dup);
+    cmp_row_u64("unmatched", a.ledger_ok, a.unm, b.ledger_ok, b.unm);
+    cmp_row_u64("active_objects", a.ledger_ok, a.active_objs, b.ledger_ok,
+                b.active_objs);
+    cmp_row_u64("active_bytes", a.ledger_ok, a.active_bytes, b.ledger_ok,
+                b.active_bytes);
+    snprintf(buf, sizeof(buf), "quality      A %s / B %s",
+             a.quality_ok ? a.quality : "缺失",
+             b.quality_ok ? b.quality : "缺失");
+    ui_line(buf);
+    ui_bottom();
+
+    ui_top("页面侧（开关可能不同，不计算差值）");
+    snprintf(buf, sizeof(buf), "page_fail    A %s / B %s",
+             !a.pf_ok ? "缺失" : (a.pf_measured ? "已采集" : "未采集"),
+             !b.pf_ok ? "缺失" : (b.pf_measured ? "已采集" : "未采集"));
+    ui_line(buf);
+    if (a.pf_measured || b.pf_measured) {
+        char av[24], bv[24];
+
+        if (a.pf_measured)
+            snprintf(av, sizeof(av), "%llu",
+                     (unsigned long long)a.pf_total);
+        else
+            km_strlcpy(av, "未采集", sizeof(av));
+        if (b.pf_measured)
+            snprintf(bv, sizeof(bv), "%llu",
+                     (unsigned long long)b.pf_total);
+        else
+            km_strlcpy(bv, "未采集", sizeof(bv));
+        snprintf(buf, sizeof(buf), "fail_count   A %s / B %s", av, bv);
+        ui_line(buf);
+    }
+    snprintf(buf, sizeof(buf), "buddy_risk   A %s / B %s",
+             !a.buddy_ok ? "未采集" : a.buddy_level,
+             !b.buddy_ok ? "未采集" : b.buddy_level);
+    ui_line(buf);
+    ui_wrap("质量状态不同不代表谁更好：时长、采样率与开关不同都会影响口径");
+    ui_bottom();
+}
+
+static void pick_baseline(struct data_pages *st)
+{
+    char names[KM_TUI_MAX_SESSIONS][KM_SESSION_ID_LEN];
+    size_t map[12];
+    size_t count;
+    size_t shown = 0;
+    size_t i;
+    int pick;
+
+    raw_leave();
+    count = collect_sessions(st->session_dir, names, KM_TUI_MAX_SESSIONS);
+    screen_clear();
+    ui_top("选择基线会话 A");
+    for (i = 0; i < count && shown < 12; i++) {
+        char buf[256];
+
+        if (strcmp(names[i], st->id) == 0)
+            continue;
+        map[shown] = i;
+        shown++;
+        snprintf(buf, sizeof(buf), "%zu) %s", shown, names[i]);
+        ui_line(buf);
+    }
+    if (shown == 0)
+        ui_line("没有其他会话可作基线：先再采集一次");
+    ui_bottom();
+    if (shown > 0) {
+        pick = ask_int("选择序号（0=取消）", 0);
+        if (pick >= 1 && (size_t)pick <= shown) {
+            km_strlcpy(st->a_id, names[map[pick - 1]], sizeof(st->a_id));
+            st->has_a = 1;
+        }
+    }
+    raw_enter();
+}
+
+static void show_data_pages(const char *session_dir, const char *id)
+{
+    struct data_pages st;
+    int page = 0;
+    char buf[300];
+
+    memset(&st, 0, sizeof(st));
+    st.session_dir = session_dir;
+    st.id = id;
+
+    raw_enter();
+    for (;;) {
+        int key;
+
+        screen_clear();
+        ui_top("会话诊断");
+        snprintf(buf, sizeof(buf), "会话 %.60s", id);
+        ui_line(buf);
+        snprintf(buf, sizeof(buf), "第 %d/%d 页 · %s", page + 1,
+                 TUI_PAGE_COUNT, page_title(page));
+        ui_line(buf);
+        ui_bottom();
+
+        switch (page) {
+        case 0:
+            page_session(&st);
+            break;
+        case 1: {
+            char path[KM_SESSION_PATH_LEN];
+
+            snprintf(path, sizeof(path), "%s/%s", session_dir, id);
+            show_page_fail_panel(path);
+            break;
+        }
+        case 2:
+            page_stacks(&st);
+            break;
+        case 3:
+            page_health(&st);
+            break;
+        case 4:
+            page_verdict(&st);
+            break;
+        default:
+            page_diff(&st);
+            break;
+        }
+
+        if (page == TUI_PAGE_COUNT - 1)
+            ui_hint("n 下一页 · p 上一页 · a 选择基线 A · q 返回");
+        else
+            ui_hint("n 下一页 · p 上一页 · q 返回");
+        fflush(stdout);
+
+        key = read_key();
+        if (key < 0 || key == 'q' || key == 'Q')
+            break;
+        if (key == 'n' || key == 'N' || key == ' ' || key == TUI_KEY_DOWN)
+            page = (page + 1) % TUI_PAGE_COUNT;
+        else if (key == 'p' || key == 'P' || key == TUI_KEY_UP)
+            page = (page + TUI_PAGE_COUNT - 1) % TUI_PAGE_COUNT;
+        else if ((key == 'a' || key == 'A') && page == TUI_PAGE_COUNT - 1)
+            pick_baseline(&st);
+    }
+    raw_leave();
+}
+
+static void show_conclusion(const char *session_dir, const char *id)
+{
+    show_data_pages(session_dir, id);
 }
 
 static void do_conclusion(const char *session_dir)

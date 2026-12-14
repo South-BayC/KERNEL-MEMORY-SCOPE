@@ -1,6 +1,7 @@
 # 构建与运行产物（按需生成，不入库）
 build/
 build-target/
+build-synth/
 sessions/
 
 # 编译与工具产物

@@ -18,6 +18,7 @@
 #include "page_fail.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "common.h"
@@ -161,6 +162,14 @@ void page_fail_stats_on_event(struct page_fail_stats *out,
         out->samples_dropped++;
 }
 
+void page_fail_stats_free_stacks(struct page_fail_stats *s)
+{
+    if (!s)
+        return;
+    free(s->sample_stacks);
+    s->sample_stacks = NULL;
+}
+
 uint64_t page_fail_covered_seconds(const struct page_fail_stats *s)
 {
     if (!s || !s->has_timestamps || s->last_ts_ns < s->first_ts_ns)
@@ -253,6 +262,14 @@ int page_fail_render_json_body(struct strbuf *out, int indent,
     strbuf_appendf(out, "\"covered_seconds\": %llu,\n",
                    (unsigned long long)page_fail_covered_seconds(s));
 
+    /*
+     * 调用栈采集门槛：报告必须说明“低阶失败没有栈”是设计使然，
+     * 不是数据丢失。UI 与文本报告都据此显示“未采集”。
+     */
+    indent_to(out, indent + 1);
+    strbuf_appendf(out, "\"stack_min_order\": %d,\n",
+                   KM_PAGE_FAIL_STACK_MIN_ORDER);
+
     /* Order 直方图：数组下标即 Order，末项为 >=MAX 的溢出桶 */
     indent_to(out, indent + 1);
     strbuf_append(out, "\"order_histogram\": {\n");
@@ -333,10 +350,17 @@ int page_fail_render_json_body(struct strbuf *out, int indent,
             strbuf_appendf(out,
                            "{\"timestamp_ns\": %llu, \"order\": %u, "
                            "\"gfp_flags\": \"0x%llx\", \"preferred_nid\": %d, "
-                           "\"pid\": %u, \"tid\": %u}%s\n",
+                           "\"pid\": %u, \"tid\": %u, \"stack_id\": %d",
                            (unsigned long long)ev->timestamp_ns, ev->order,
                            (unsigned long long)ev->gfp_flags,
                            (int)ev->preferred_nid, ev->pid, ev->tid,
+                           (int)ev->stack_id);
+            if (s->sample_stacks && s->sample_stacks[idx][0]) {
+                strbuf_append(out, ", \"stack\": \"");
+                strbuf_append_json_escaped(out, s->sample_stacks[idx]);
+                strbuf_append(out, "\"");
+            }
+            strbuf_appendf(out, "}%s\n",
                            (i + 1 == s->samples_kept) ? "" : ",");
         }
         indent_to(out, indent + 1);

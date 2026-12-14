@@ -1471,6 +1471,49 @@ static void report_page_fail(const char *json)
                 printf("\n");
             }
 
+            /*
+             * 失败调用栈：只在 Order >= stack_min_order 时采集。
+             * 没有样本时明确写“未采集”，不能显示为空栈或伪造路径。
+             */
+            if (n_total && total > 0) {
+                const struct json_node *samples =
+                    json_member(root, "samples");
+                const struct json_node *n_min =
+                    json_member(root, "stack_min_order");
+                uint64_t min_order =
+                    n_min ? json_uint(n_min, 0)
+                          : (uint64_t)KM_PAGE_FAIL_STACK_MIN_ORDER;
+                size_t sn = json_array_size(samples);
+                size_t si;
+                size_t shown = 0;
+
+                for (si = 0; si < sn; si++) {
+                    const struct json_node *s =
+                        json_array_at(samples, si);
+                    const char *st = json_string(json_member(s, "stack"), "");
+
+                    if (!st[0])
+                        continue;
+                    if (shown == 0)
+                        printf("  失败调用栈（最近样本）:\n");
+                    if (shown < 3)
+                        printf("    Order %llu / pid %llu: %.220s\n",
+                               (unsigned long long)json_uint(
+                                   json_member(s, "order"), 0),
+                               (unsigned long long)json_uint(
+                                   json_member(s, "pid"), 0),
+                               st);
+                    shown++;
+                }
+                if (shown == 0)
+                    printf("  失败调用栈          : 未采集"
+                           "（仅 Order>=%llu 采集；或栈获取失败）\n",
+                           (unsigned long long)min_order);
+                else if (shown > 3)
+                    printf("    …… 另有 %zu 条带栈样本，见 page_fail.json\n",
+                           shown - 3);
+            }
+
             if (n_total && total == 0 && n_entry) {
                 /*
                  * 关键区分：探针在工作（entry_seen > 0）却 0 次失败，

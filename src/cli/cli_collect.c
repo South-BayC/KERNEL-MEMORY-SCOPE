@@ -841,6 +841,83 @@ static int stack_excluded(const char *stack_text, const char *const *patterns,
     return 0;
 }
 
+/*
+ * 把 page_fail 样本里的 stack_id 符号化成文本，随会话落盘。
+ *
+ * 时机：采集已停止、collector 尚未销毁、栈 map 仍可读。
+ * 只对 Order >= KM_PAGE_FAIL_STACK_MIN_ORDER 的样本有 stack_id；
+ * 低阶样本保持空文本，报告显示“未采集”，不能伪造调用栈。
+ */
+static void page_fail_symbolize_samples(struct page_fail_stats *pf,
+                                        struct km_collector *collector)
+{
+    struct ksymtab ktab;
+    char err[256];
+    size_t i;
+
+    if (!pf || !collector || pf->samples_kept == 0)
+        return;
+
+    /*
+     * 先检查是否真的存在带栈样本：没有就不分配文本数组，
+     * 避免“开了 page-fail 但全是低阶失败”的会话白占 512 KiB。
+     */
+    {
+        size_t k;
+        int any = 0;
+
+        for (k = 0; k < pf->samples_kept; k++) {
+            size_t idx = (pf->samples_head + KM_PAGE_FAIL_SAMPLE_CAPACITY -
+                          pf->samples_kept + k) %
+                         KM_PAGE_FAIL_SAMPLE_CAPACITY;
+
+            if (pf->samples[idx].stack_id >= 0) {
+                any = 1;
+                break;
+            }
+        }
+        if (!any)
+            return;
+    }
+
+    pf->sample_stacks = calloc(KM_PAGE_FAIL_SAMPLE_CAPACITY,
+                               sizeof(*pf->sample_stacks));
+    if (!pf->sample_stacks)
+        return;
+
+    err[0] = '\0';
+    if (ksymtab_load(&ktab, "/proc/kallsyms", err, sizeof(err)) != 0) {
+        page_fail_stats_free_stacks(pf);
+        return;
+    }
+    if (ktab.addresses_are_zeroed) {
+        ksymtab_free(&ktab);
+        page_fail_stats_free_stacks(pf);
+        return;
+    }
+
+    for (i = 0; i < pf->samples_kept; i++) {
+        size_t idx = (pf->samples_head + KM_PAGE_FAIL_SAMPLE_CAPACITY -
+                      pf->samples_kept + i) %
+                     KM_PAGE_FAIL_SAMPLE_CAPACITY;
+        uint64_t frames[32];
+        int nframes;
+
+        if (pf->samples[idx].stack_id < 0)
+            continue;
+
+        nframes = km_collector_get_stack(collector,
+                                         pf->samples[idx].stack_id, frames,
+                                         sizeof(frames) / sizeof(frames[0]));
+        if (nframes > 0)
+            (void)ksymtab_render_stack(&ktab, frames, (size_t)nframes,
+                                       pf->sample_stacks[idx],
+                                       KM_PAGE_FAIL_STACK_TEXT);
+    }
+
+    ksymtab_free(&ktab);
+}
+
 static int cmd_start(int argc, char **argv)
 {
     struct collector_config cfg;
@@ -3334,6 +3411,8 @@ static int cmd_start(int argc, char **argv)
         }
 
         rpt.stats = stats;
+        if (stats.page_fail.measured && stats.page_fail.attach_ok)
+            page_fail_symbolize_samples(&stats.page_fail, collector);
         rpt.page_fail = stats.page_fail;
         rpt.ledger = js;
         rpt.ledger_memory_bytes = ledger_memory_bytes(ctx.ledger);
@@ -3699,6 +3778,7 @@ static int cmd_start(int argc, char **argv)
         }
     }
 
+    page_fail_stats_free_stacks(&stats.page_fail);
     km_collector_destroy(collector);
     ledger_destroy(ctx.ledger);
     km_event_queue_destroy(&ctx.queue);

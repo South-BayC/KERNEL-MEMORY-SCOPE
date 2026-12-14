@@ -195,7 +195,7 @@ static int dispatch_record(struct km_collector *c, const void *data, size_t size
     /*
      * 同一 events Ring Buffer 现在承载两种记录：
      *   sizeof(km_mem_event)      = 48：alloc/free 生命周期事件
-     *   sizeof(km_page_fail_event)= 32：页面分配失败记录
+     *   sizeof(km_page_fail_event)= 40：页面分配失败记录
      *
      * 按长度分派而不是给 km_mem_event 加字段：
      * 加字段会改掉 48 字节布局，影响账本、Ring Buffer 记录与既有会话
@@ -261,7 +261,7 @@ static int on_ringbuf_event(void *ctx, void *data, size_t size)
 #if KM_TRANSPORT_PERF
 /*
  * perf 记录的封装在不同 libbpf/内核组合下不完全一致：
- * 有的是裸 48/32 字节，有的前面带 4 字节 RAW 长度，还有的尾部多 4 字节。
+ * 有的是裸 48/40 字节，有的前面带 4 字节 RAW 长度，还有的尾部多 4 字节。
  * 不按固定偏移猜，而是用事件自身的字段做校验：
  *   alloc/free: timestamp != 0 且 type ∈ {ALLOC, FREE}
  *   page_fail : timestamp != 0 且 order 合法

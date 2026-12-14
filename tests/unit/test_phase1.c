@@ -211,9 +211,10 @@ static void test_event_size_and_alignment(void)
      * 一旦漂移，失败记录会被当成 48 字节的 alloc/free 事件解析（或反之），
      * 产生完全错乱的数据而不是报错。
      */
-    CHECK_EQ_U64(sizeof(struct km_page_fail_event), 32,
-                 "km_page_fail_event 大小为 32 字节");
-    CHECK_EQ_U64(sizeof(struct km_page_fail_event) % 8, 0, "失败记录 8 字节对齐");
+    CHECK_EQ_U64(sizeof(struct km_page_fail_event), 40,
+                 "km_page_fail_event 大小为 40 字节（含 stack_id 与对齐位）");
+    CHECK_EQ_U64(sizeof(struct km_page_fail_event) % 8, 0,
+                 "失败记录 8 字节对齐");
     CHECK(sizeof(struct km_page_fail_event) != sizeof(struct km_mem_event),
           "两种记录长度必须不同（长度即类型判别依据）");
 }
