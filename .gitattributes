@@ -1,0 +1,10 @@
+# 项目面向 Linux 构建与运行；统一按 LF 入库与检出，
+# 避免 Windows 端 core.autocrlf 把 shell/python 脚本转成 CRLF。
+* text=auto eol=lf
+*.sh text eol=lf
+*.py  text eol=lf
+*.c   text eol=lf
+*.h   text eol=lf
+*.json text eol=lf
+*.md  text eol=lf
+*.svg text eol=lf
