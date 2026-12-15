@@ -121,6 +121,51 @@ __alloc_frozen_pages_noprof+0x1 <- vma_alloc_folio_noprof+0x6d
 不补空帧；上图的失败事件由合成注入制造（报告里带 `synthetic` 标记），
 **只能证明链路正确，不能当作真实失败覆盖率**。
 
+复现这套链路只需三步，不需要 `CONFIG_FAULT_INJECTION`：
+
+```bash
+# 1) 合成注入构建（宏只影响探针判定，不改变产品默认行为）
+cmake -S . -B build-synth -DKMSCOPE_SYNTHETIC_PAGE_FAIL_ORDER=1
+cmake --build build-synth -j
+
+# 2) 制造 Order-9 请求：256 MiB 匿名映射 + MADV_HUGEPAGE，逐页触碰后 DONTNEED
+cat > /tmp/thp-hog.c <<'EOF'
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <sys/mman.h>
+
+int main(void)
+{
+    const size_t len = 256UL << 20;
+    char *p = mmap(NULL, len, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+    if (p == MAP_FAILED) {
+        perror("mmap");
+        return 1;
+    }
+    if (madvise(p, len, MADV_HUGEPAGE) != 0)
+        perror("madvise");
+    for (int r = 0; r < 4; r++) {
+        for (size_t i = 0; i < len; i += 4096)
+            p[i] = (char)r;
+        madvise(p, len, MADV_DONTNEED);
+    }
+    munmap(p, len);
+    return 0;
+}
+EOF
+gcc -O1 -Wall -o /tmp/thp-hog /tmp/thp-hog.c
+
+# 3) 采集 12 秒，第 4 秒起跑负载；会话落在 sessions/ 便于复核
+sudo ./build-synth/kmscope start --duration 12 --page-fail --stacks \
+     --inject-synthetic --session-dir sessions &
+sleep 4; /tmp/thp-hog; wait
+```
+
+产物里的 `synthetic: true` 与 `synthetic_injected == total` 是判读前提：
+满足这两条才说明"本次观测期内没有混入真实失败"，否则数据不可用于链路结论。
+
 ### 工程指标
 
 | 维度 | 实测 |
@@ -129,7 +174,7 @@ __alloc_frozen_pages_noprof+0x1 <- vma_alloc_folio_noprof+0x6d
 | 链路可靠性 | 内核提交失败 **0**；用户态队列丢弃 **0** |
 | 账本规模 | 1,048,576 槽位 / **56.1 MiB**；活动字节不变式成立 |
 | 处理延迟 | 90.3% < 1 µs；最大 1.33 ms（60 秒真实负载） |
-| 失败调用栈 | Order-9 失败 **3,288** 条样本，入环 882、带 `stack_id` 882、符号化 **100%**（合成注入，仅链路验证） |
+| 失败调用栈 | Order-9 失败 **3,072** 条，样本环保留 **1,024/1,024** 全部带 `stack_id` 并符号化 **100%**（合成注入，仅链路验证） |
 | 验收 | 17 套单测 × 2 构建；L1 116 项集成检查；部署包按需生成并附 SHA-256 |
 
 ### 诊断输出示例
@@ -328,44 +373,140 @@ sudo ./build/kmscope tui        # 采集需要 root；只看报告可普通用�
 - 样本环满时提示“仅保留最近 N 条”；
 - CMA 分配失败标注“未实现（仅能力探测）”。
 
-会话诊断面板实测数值（第 1 页，同一次 30 秒会话）：
+##### 第 1 页实测数值（`20261215-043048-343307301-5425-0`，12.9 秒会话）
 
 | 字段 | 值 |
 |---|---|
-| `alloc` / `free` | 9,614 / 7,104 |
-| 活动对象（字节） | 2,555（196,504） |
-| 峰值活动对象 | 2,573 |
-| 未匹配 / 重复 / 去重 / 复用 | 383 / 332 / 6 / 3,949 |
-| 字节不变式 | ✓ 196,504 = 4,526,813 − 4,330,309 |
-| 数据源 | `heap + buddy + page_fail`（未开 `--stacks` / `--bulk-free`） |
-| 数据质量 | `DEGRADED`（重复与未匹配导致，丢失率仍为 0） |
+| 运行 / 采集 / 事件跨度 | 12.9 s / 12.6 s / 12.1 s |
+| `alloc` / `free` | 4,583 / 2,610 |
+| 活动对象（字节） | 2,015（121,328） |
+| 峰值活动对象 | 2,029 |
+| 未匹配 / 重复 / 去重 / 复用 | 110 / 68 / 0 / 1,933 |
+| 字节不变式 | ✓ 121,328 = 2,227,935 − 2,106,607 |
+| 数据源 | `heap + buddy + stacks + page_fail`（未开 `--bulk-free` / `--cache-free`） |
+| 数据质量 | `DEGRADED`（重复 68 与未匹配 110 导致，丢失率仍为 0.00%） |
 
-第 6 页原样输出（A/B 为 `/tmp/km-cmp` 下两次真实采集会话）：
+##### 第 2 页原样输出（同一次会话）
 
 ```text
 ╭─ 会话诊断 ─────────────────────────────────────────────────────────────────╮
-│ 会话 20261214-134942-259052433-7343-0                                      │
+│ 会话 20261215-043048-343307301-5425-0                                      │
+│ 第 2/6 页 · 高阶页失败                                                     │
+╰────────────────────────────────────────────────────────────────────────────╯
+╭─ 页面分配失败 ─────────────────────────────────────────────────────────────╮
+│ 失败总数 3119   观测 13 秒   样本 1024 条                                  │
+│ 样本环已满：更早的失败样本被覆盖，仅保留最近样本                           │
+│  Order 1=12 Order 2=34 Order 3=1 Order 9=3072                              │
+│ 参数缺失 0   入口 122002   入口漏配对 286   栈溢出 132                     │
+│ 探针: 内核条目 12/12   启动自检入口 101544                                 │
+│ 合成注入 3119 条：只验证记录与上报链路，不是真实失败证据                   │
+│ 高阶页失败请求（Order>=4）:                                                │
+│   PID 5428（pid:5428）  Order 9  ×1014                                     │
+│        GFP 0x3d24ca   NID 0                                                │
+│ 失败调用栈（最近样本）:                                                    │
+│   Order 9 / pid 5428:                                                      │
+│ __alloc_frozen_pages_noprof+0x1 <- vma_alloc_folio_noprof+0x6d <-          │
+│ vma_alloc_anon_folio_pmd+0x37 <- __do_huge_pmd_anonymous_page+0x2f <-      │
+│ do_huge_pmd_anonymous_page+0xa0 <- __handle_mm_fault+0x720 <-              │
+│ handle_mm_fault+0x13d <- do_user_addr_fault+0x1d2 <- exc_page_fault+0x81   │
+│ <- asm_exc_page_fault+0x27                                                 │
+│   Order 9 / pid 5428:（栈与上一条相同，此处省略）                          │
+│ 数据边界：只统计失败请求；成功的高阶分配不记录                             │
+│ CMA 分配失败：未实现（仅能力探测，不做结论）                               │
+╰────────────────────────────────────────────────────────────────────────────╯
+n 下一页 · p 上一页 · q 返回
+```
+
+这屏能自证的三件事：
+
+- `synthetic_injected == total == 3119`：本次**全部**是合成事件，没有混入真实失败；
+- `Order 9 = 3072`、`入口 122002`、`入口漏配对 286`、`栈溢出 132` 四个数互不矛盾：
+  高阶请求确实进了入口暂存，漏配对与栈溢出都有独立计数，不是"差额不明"；
+- `探针: 内核条目 12/12` = 6 CPU × 2（入口 + 返回），覆盖全核才敢说"失败总数完整"。
+
+`启动自检入口 101544` 的口径必须说清楚：它是**自检窗口内全系统的入口次数**，
+不是自检自身独占的触发数（系统其他分配同样计入），不能当作"自检触发 10 万次"来引用。
+
+##### 第 3 页原样输出（截取 Top 3，第 4、5 名是同一组 kprobe 注册路径）
+
+```text
+╭─ 会话诊断 ─────────────────────────────────────────────────────────────────╮
+│ 会话 20261215-043048-343307301-5425-0                                      │
+│ 第 3/6 页 · 活动对象路径                                                   │
+╰────────────────────────────────────────────────────────────────────────────╯
+╭─ 指纹汇总 ─────────────────────────────────────────────────────────────────╮
+│ 路径 10   活动对象 2015   活动字节 121328   溢出 0                         │
+│ 栈获取成功 4515 / 缺失 0（100.00%）                                        │
+╰────────────────────────────────────────────────────────────────────────────╯
+╭─ 活动字节 Top 5 ───────────────────────────────────────────────────────────╮
+│ 1. 768 对象 / 55296 字节 / 窗口增长 +0                                     │
+│ __kmalloc_cache_node_noprof+0x29f <- __get_vm_area_node+0xbc <-            │
+│ __vmalloc_node_range_noprof+0xb8 <- __vmalloc_node_noprof+0x4e <-          │
+│ objpool_init_percpu_slots+0x1fa <- objpool_init+0xff <-                    │
+│ rethook_alloc+0xdc <- register_kretprobe+0xf1 <-                           │
+│ __register_trace_kprobe.part.0+0xba <- create_local_trace_kprobe+0xf5 <-   │
+│ perf_kprobe_init+0x33 <- perf_kprobe_event_init+0x43 <-                    │
+│ perf_try_init_event+0x56 <- perf_init_event+0xfe <-                        │
+│ perf_event_alloc+0x3da <- __do_sys_perf_event_open+0x34e <-                │
+│ __x64_sys_perf_event_open+0x22                                             │
+│ 2. 72 对象 / 10944 字节 / 窗口增长 +5472                                   │
+│ __kmalloc_cache_noprof+0x2ac <- vmw_user_fence_create+0x76 [vmwgfx] <-     │
+│ vmw_execbuf_fence_commands+0x89 [vmwgfx] <- vmw_execbuf_process+0x817      │
+│ [vmwgfx] <- vmw_execbuf_ioctl+0x105 [vmwgfx] <- drm_ioctl_kernel+0xb7 <-   │
+│ drm_ioctl+0x2ec <- vmw_generic_ioctl+0xc2 [vmwgfx] <-                      │
+│ vmw_unlocked_ioctl+0x15 [vmwgfx] <- __x64_sys_ioctl+0xa5 <-                │
+│ x64_sys_call+0x1250 <- do_syscall_64+0xd9 <-                               │
+│ entry_SYSCALL_64_after_hwframe+0x76                                        │
+│ 3. 135 对象 / 9720 字节 / 窗口增长 +792                                    │
+│ __kmalloc_cache_noprof+0x2ac <- kernfs_fop_open+0x34d <-                   │
+│ do_dentry_open+0x13e <- vfs_open+0x2a <- do_open+0x2b7 <-                  │
+│ path_openat+0x119 <- do_file_open+0xe0 <- do_sys_openat2+0x7d <-           │
+│ __x64_sys_openat+0x54 <- x64_sys_call+0x222a <- do_syscall_64+0xd9 <-      │
+│ entry_SYSCALL_64_after_hwframe+0x76                                        │
+╰────────────────────────────────────────────────────────────────────────────╯
+n 下一页 · p 上一页 · q 返回
+```
+
+**Top 1 是采集器自己，这一条必须点名。** `perf_event_open → perf_kprobe_init →
+register_kretprobe → rethook_alloc → objpool_init` 正是 kmscope 注册 kprobe 时
+内核侧的分配，Top 4（768 × 8 字节的 vmalloc 页表）同源。也就是说
+2,015 个活动对象、121,328 字节里约一半来自探针自身。
+
+这不是隐藏的缺陷，而是**自查污染**：工具观测的对象包含它自己。它同时是最硬的
+证据——能把这条路径一路符号化到 `objpool_init`，说明栈采集与符号表是真的在工作。
+所以读这一页时，判断标准是"有没有出现**与探针无关**的路径在窗口内持续增长"：
+上表第 2 名 `vmwgfx` 围栏对象的窗口增长 `+5472` 就是这类信号，第 1、3、4、5 名的
+`窗口增长 +0 / +792` 则主要是采集期一次性建立的开销。
+
+##### 第 6 页原样输出（A/B 为 `sessions/` 下两次真实采集会话）
+
+```text
+╭─ 会话诊断 ─────────────────────────────────────────────────────────────────╮
+│ 会话 20261215-043048-343307301-5425-0                                      │
 │ 第 6/6 页 · 历史会话对比                                                   │
 ╰────────────────────────────────────────────────────────────────────────────╯
 ╭─ 会话 A → B ───────────────────────────────────────────────────────────────╮
-│ A 20261214-133154-631982510-7271-0                                         │
-│ B 20261214-134942-259052433-7343-0                                         │
+│ A 20261215-034536-806603409-5102-0                                         │
+│ B 20261215-043048-343307301-5425-0                                         │
 ├────────────────────────────────────────────────────────────────────────────┤
 │ 指标            A            B            Δ                                │
-│ duplicate       745          332          -413                             │
-│ unmatched       684          383          -301                             │
-│ active_objects  2869         2555         -314                             │
-│ active_bytes    236760       196504       -40256                           │
+│ duplicate       88           68           -20                              │
+│ unmatched       65           110          +45                              │
+│ active_objects  1973         2015         +42                              │
+│ active_bytes    120415       121328       +913                             │
 │ quality      A DEGRADED / B DEGRADED                                       │
 ╰────────────────────────────────────────────────────────────────────────────╯
 ╭─ 页面侧（开关可能不同，不计算差值） ───────────────────────────────────────╮
 │ page_fail    A 已采集 / B 已采集                                           │
-│ fail_count   A 670 / B 3550                                                │
+│ fail_count   A 3103 / B 3119                                               │
 │ buddy_risk   A none / B none                                               │
 │ 质量状态不同不代表谁更好：时长、采样率与开关不同都会影响口径               │
 ╰────────────────────────────────────────────────────────────────────────────╯
 n 下一页 · p 上一页 · a 选择基线 A · q 返回
 ```
+
+B 比 A 多开了 `--stacks`，两次采集的时长与负载也不完全相同，因此只有账本与质量
+指标计算差值；页面失败与 Buddy 只并排展示，**不给出"谁更好"的差值**。
 
 实时仪表盘分五块：
 
@@ -799,11 +940,18 @@ KERNEL-MEMORY-SCOPE/
   探针开销落在**全部**分配路径上（每次分配都要入口暂存 + 返回查询），
   栈采集只落在 Order>=4 的请求上，因此整体仍不默认开启
 - **失败调用栈链路已验证**：合成注入 + THP 压测（256 MiB `MADV_HUGEPAGE`）
-  下，3,288 次 Order-9 失败样本全部带 `stack_id` 与符号化文本，帧序为
+  下，3,072 次 Order-9 失败、样本环保留 1,024 条，全部带 `stack_id` 与符号化文本
+  （`high_with_stack == samples_kept`），帧序为
   `__alloc_frozen_pages_noprof <- vma_alloc_folio_noprof <-
   vma_alloc_anon_folio_pmd <- __do_huge_pmd_anonymous_page <- __handle_mm_fault`。
   这只证明记录与上报链路正确，**不代表真实失败覆盖率**（合成数据在报告里带
   `synthetic` 标记）
+- **采集器自身的分配会进入账本与指纹**：注册 kprobe 时
+  `perf_event_open → perf_kprobe_init → register_kretprobe → rethook_alloc →
+  objpool_init` 产生的内核分配被正常记账，实测占 12.9 秒会话活动字节约一半
+  （768 对象 / 55,296 字节，另加 768 × 8 字节的 vmalloc 页表）。
+  这是**自查污染**而非应用分配：读第 3 页时应关注"窗口增长非零且与探针无关"的路径，
+  不能直接拿 Top 1 当应用热点
 - **失败总数精确，但请求参数可能缺失**：入口探针可能被内核的 BPF 递归保护
   静默跳过（同一 CPU 已有 BPF 程序执行时），或该帧被栈溢出丢弃。
   这类失败**仍然计数**（`order` 用哨兵值标记为不可知），只进总数与时间轴，
