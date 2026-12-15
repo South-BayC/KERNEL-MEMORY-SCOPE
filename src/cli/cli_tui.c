@@ -1517,19 +1517,45 @@ static void show_page_fail_panel(const char *session_path)
 
     {
         char buf[256];
-        int64_t kp_listed = json_int(json_member(pf, "kprobe_listed"), -1);
-        int64_t selftest = json_int(json_member(pf, "selftest_entry"), -1);
+        /*
+         * 诊断计数在 diagnostics 之下，与顶层计数不同层。
+         * 从 pf 顶层取会永远拿到默认值：0 伪装成"确实为 0"，
+         * -1 让整行被跳过，两种表现都看不出"没读到"。
+         */
+        const struct json_node *diag = json_member(pf, "diagnostics");
+        int readable =
+            json_bool_lenient(json_member(diag, "stat_readable"), 0);
+        int64_t kp_listed = json_int(json_member(diag, "kprobe_listed"), -1);
+        int64_t selftest = json_int(json_member(diag, "selftest_entry"), -1);
+        char entry_txt[24];
+        char missed_txt[24];
+        char overflow_txt[24];
+
+        /*
+         * 读不到时必须显示"未核对"：把未采集渲染成 0，
+         * 会让"探针没工作"与"探针工作但零次触发"变成同一句话。
+         */
+        if (readable) {
+            snprintf(entry_txt, sizeof(entry_txt), "%llu",
+                     (unsigned long long)json_uint(
+                         json_member(diag, "entry_seen"), 0));
+            snprintf(missed_txt, sizeof(missed_txt), "%llu",
+                     (unsigned long long)json_uint(
+                         json_member(diag, "entry_missed"), 0));
+            snprintf(overflow_txt, sizeof(overflow_txt), "%llu",
+                     (unsigned long long)json_uint(
+                         json_member(diag, "stack_overflow"), 0));
+        } else {
+            km_strlcpy(entry_txt, "未核对", sizeof(entry_txt));
+            km_strlcpy(missed_txt, "未核对", sizeof(missed_txt));
+            km_strlcpy(overflow_txt, "未核对", sizeof(overflow_txt));
+        }
 
         snprintf(buf, sizeof(buf),
-                 "参数缺失 %llu   入口 %llu   入口漏配对 %llu   栈溢出 %llu",
+                 "参数缺失 %llu   入口 %s   入口漏配对 %s   栈溢出 %s",
                  (unsigned long long)json_uint(
                      json_member(pf, "unattributed_failures"), 0),
-                 (unsigned long long)json_uint(json_member(pf, "entry_seen"),
-                                               0),
-                 (unsigned long long)json_uint(json_member(pf, "entry_missed"),
-                                               0),
-                 (unsigned long long)json_uint(
-                     json_member(pf, "stack_overflow"), 0));
+                 entry_txt, missed_txt, overflow_txt);
         ui_wrap(buf);
 
         if (kp_listed >= 0 || selftest >= 0) {
@@ -1540,7 +1566,7 @@ static void show_page_fail_panel(const char *session_path)
                 snprintf(listed, sizeof(listed), "%lld/%lld",
                          (long long)kp_listed,
                          (long long)json_int(
-                             json_member(pf, "kprobe_expected"), 0));
+                             json_member(diag, "kprobe_expected"), 0));
             else
                 km_strlcpy(listed, "未核对", sizeof(listed));
             if (selftest >= 0)
@@ -1553,10 +1579,16 @@ static void show_page_fail_panel(const char *session_path)
         }
 
         if (json_bool_lenient(json_member(pf, "synthetic"), 0)) {
-            snprintf(buf, sizeof(buf),
-                     "合成注入 %llu 条：只验证记录与上报链路，不是真实失败证据",
-                     (unsigned long long)json_uint(
-                         json_member(pf, "synthetic_injected"), 0));
+            if (readable)
+                snprintf(buf, sizeof(buf),
+                         "合成注入 %llu 条：只验证记录与上报链路，"
+                         "不是真实失败证据",
+                         (unsigned long long)json_uint(
+                             json_member(diag, "synthetic_injected"), 0));
+            else
+                snprintf(buf, sizeof(buf),
+                         "合成注入次数未核对：只验证记录与上报链路，"
+                         "不是真实失败证据");
             ui_wrap(buf);
         }
     }
